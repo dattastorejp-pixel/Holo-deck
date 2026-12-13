@@ -55,8 +55,11 @@ class HololiveViewModel(application: Application) : AndroidViewModel(application
     val runHistory: StateFlow<List<RunHistoryEntity>> = repository.runHistoryFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val activeDeck: StateFlow<SavedDeckEntity?> = combine(savedDecks, settings) { decks, appSettings ->
-        decks.firstOrNull { it.id == appSettings.activeDeckId }
+    val activeDeck: StateFlow<SavedDeckEntity?> = combine(
+        savedDecks,
+        settingsDataStore.activeDeckIdFlow
+    ) { decks, persistedActiveDeckId ->
+        decks.firstOrNull { it.id == persistedActiveDeckId }
             ?: decks.firstOrNull { it.isActive }
             ?: decks.firstOrNull()
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)

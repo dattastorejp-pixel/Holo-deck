@@ -228,7 +228,7 @@ fun SettingsScreen(
                         FilterChip(
                             selected = settings.graphicsQuality == quality,
                             onClick = { onSelectGraphicsQuality(quality) },
-                            label = { Text(quality.label) },
+                            label = { Text(quality.displayName) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = HoloCyan,
                                 selectedLabelColor = StageMidnight
