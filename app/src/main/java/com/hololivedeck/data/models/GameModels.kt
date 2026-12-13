@@ -45,7 +45,8 @@ enum class TileType {
     BUFF_ATK,
     BUFF_ASPD,
     HAZARD,
-    LOCKED
+    LOCKED,
+    DESTROYED
 }
 
 @Serializable

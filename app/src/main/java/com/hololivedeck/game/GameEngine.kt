@@ -218,10 +218,7 @@ class GameEngine(
                     val current = _state.value
                     if (current.phase == GamePhase.DEPLOYING) {
                         performDeployment(costSouls = 0)
-                        _state.value = _state.value.copy(
-                            phase = GamePhase.COMBAT,
-                            waveInfo = _state.value.waveInfo.copy(deployCountdownTicks = 0)
-                        )
+                        enterCombatPhase(_state.value.tick)
                     }
                 }
                 is EngineCommand.UpdateAdjacencyRule -> {
@@ -323,6 +320,7 @@ class GameEngine(
         interactionQueue.resetForNewRound()
         val nextWaveNum = current.waveInfo.waveNumber + 1
         val prepared = waveManager.prepareWave(nextWaveNum)
+        val previewModType = waveManager.modifierForWave(nextWaveNum)
         val synergyEval = synergyManager.evaluate(units)
 
         _state.value = current.copy(
@@ -331,6 +329,9 @@ class GameEngine(
             gridRows = battlefield.rows,
             cells = battlefield.snapshotCells(),
             units = units.toList(),
+            activeTargetLinks = emptyList(),
+            activeWaveModifier = ActiveWaveModifier(type = previewModType),
+            boardClearSweepProgress = 0f,
             drawPileIds = deckManager.snapshotDrawPile(),
             discardPileIds = deckManager.snapshotDiscardPile(),
             nextDrawCardId = deckManager.peekNextCardId(),
@@ -432,6 +433,7 @@ class GameEngine(
             cells = battlefield.snapshotCells(),
             units = units.toList(),
             enemies = emptyList(),
+            activeTargetLinks = emptyList(),
             projectiles = emptyList(),
             slashEffects = emptyList(),
             damageNumbers = emptyList(),
@@ -439,6 +441,8 @@ class GameEngine(
             discardPileIds = deckManager.snapshotDiscardPile(),
             nextDrawCardId = deckManager.peekNextCardId(),
             waveInfo = wave1Info,
+            activeWaveModifier = ActiveWaveModifier(),
+            boardClearSweepProgress = 0f,
             stageHp = 100,
             maxStageHp = 100,
             souls = initialSouls + queueResult.soulsGained,
@@ -600,16 +604,7 @@ class GameEngine(
                     val remaining = (current.waveInfo.deployCountdownTicks - 1).coerceAtLeast(0)
                     if (remaining == 0) {
                         performDeployment(costSouls = 0)
-                        _state.value = _state.value.copy(
-                            tick = nextTick,
-                            phase = GamePhase.COMBAT,
-                            waveInfo = _state.value.waveInfo.copy(deployCountdownTicks = 0),
-                            lastEventBanner = if (current.waveInfo.isBossWave) {
-                                "BOSS WAVE ${current.waveInfo.waveNumber} ENGAGED!"
-                            } else {
-                                "Wave ${current.waveInfo.waveNumber} Engaged!"
-                            }
-                        )
+                        enterCombatPhase(nextTick)
                     } else {
                         _state.value = current.copy(
                             tick = nextTick,
@@ -627,7 +622,8 @@ class GameEngine(
                     val updatedWave = waveManager.stepSpawning(
                         waveInfo = current.waveInfo,
                         enemyManager = enemyManager,
-                        battlefieldCols = battlefield.cols,
+                        battlefield = battlefield,
+                        random = simRandom,
                         enemies = enemies
                     )
 
@@ -678,7 +674,8 @@ class GameEngine(
                         interactionQueue = interactionQueue,
                         cursorPowerManager = cursorPowerManager,
                         equippedRelicIds = equippedRelicIds,
-                        rushiaStacks = rushiaStacks
+                        rushiaStacks = rushiaStacks,
+                        allowCombatActions = true
                     )
                     rushiaStacks += combatStep.rushiaBonusStacksGained
 
@@ -690,6 +687,40 @@ class GameEngine(
                         slashEffects = slashEffects,
                         damageNumbers = damageNumbers
                     )
+
+                    var nextModifier = current.activeWaveModifier
+                    var modifierBanner: String? = null
+
+                    // Bind spawned Destroyer boss ID if active
+                    val liveBoss = enemies.firstOrNull { it.isBoss }
+                    if (liveBoss != null &&
+                        nextModifier.type == WaveModifierType.THE_DESTROYER &&
+                        nextModifier.sourceBossId == null
+                    ) {
+                        nextModifier = nextModifier.copy(sourceBossId = liveBoss.instanceId)
+                    }
+
+                    // Restore destroyed tiles immediately when The Destroyer boss falls
+                    if (nextModifier.type == WaveModifierType.THE_DESTROYER &&
+                        nextModifier.destroyedCoords.isNotEmpty() &&
+                        combatStep.defeatedBossIds.isNotEmpty()
+                    ) {
+                        val restored = battlefield.restoreDestroyedTiles()
+                        for (coord in restored) {
+                            slashEffects.add(
+                                SlashEffect(
+                                    id = "restore_${coord.col}_${coord.row}_$nextTick",
+                                    x = coord.col + 0.5f,
+                                    y = coord.row + 0.5f,
+                                    radius = 0.9f,
+                                    colorHex = 0xFF34D399,
+                                    maxAgeTicks = 14
+                                )
+                            )
+                        }
+                        nextModifier = nextModifier.copy(destroyedCoords = emptyList())
+                        modifierBanner = "The Destroyer defeated — ${restored.size} destroyed tiles restored!"
+                    }
 
                     val nextStageHp = (current.stageHp - enemyStep.breachDamage).coerceAtLeast(0)
                     val totalDefeatedWave = updatedWave.defeatedEnemies + combatStep.killsThisTick
@@ -710,7 +741,7 @@ class GameEngine(
                     val nextWaveInfo = if (nextPhase == GamePhase.WAVE_CLEAR) {
                         updatedWave.copy(
                             defeatedEnemies = totalDefeatedWave,
-                            waveClearCountdownTicks = 24
+                            waveClearCountdownTicks = 28
                         )
                     } else {
                         updatedWave.copy(defeatedEnemies = totalDefeatedWave)
@@ -722,6 +753,7 @@ class GameEngine(
                     val banner = when {
                         nextPhase == GamePhase.DEFEAT -> "Stage Breached! Defeat on Wave ${updatedWave.waveNumber}."
                         nextPhase == GamePhase.VICTORY -> "All ${updatedWave.maxWaves} Waves Cleared! Concert Encore Victory!"
+                        modifierBanner != null -> modifierBanner
                         nextPhase == GamePhase.WAVE_CLEAR -> "Wave ${updatedWave.waveNumber} Cleared! +10 Souls"
                         queueResult.bannerMessage != null -> queueResult.bannerMessage
                         enemyStep.bannerMessage != null -> enemyStep.bannerMessage
@@ -738,10 +770,13 @@ class GameEngine(
                         cells = battlefield.snapshotCells(),
                         units = units.toList(),
                         enemies = enemies.toList(),
+                        activeTargetLinks = if (nextPhase == GamePhase.COMBAT) combatStep.activeTargetLinks else emptyList(),
                         projectiles = projectiles.toList(),
                         slashEffects = slashEffects.toList(),
                         damageNumbers = damageNumbers.toList(),
                         waveInfo = nextWaveInfo,
+                        activeWaveModifier = nextModifier,
+                        boardClearSweepProgress = if (nextPhase == GamePhase.WAVE_CLEAR) 0.05f else 0f,
                         stageHp = healedStageHp,
                         souls = current.souls + combatStep.soulsGained + queueResult.soulsGained + clearBonusSouls,
                         totalKills = totalKillsUpdated,
@@ -759,6 +794,7 @@ class GameEngine(
 
                 GamePhase.WAVE_CLEAR -> {
                     val remaining = (current.waveInfo.waveClearCountdownTicks - 1).coerceAtLeast(0)
+                    val sweepProgress = (1f - (remaining.toFloat() / 28f)).coerceIn(0f, 1f)
                     val combatStep = combatManager.updateCombat(
                         tick = nextTick,
                         battlefield = battlefield,
@@ -770,9 +806,23 @@ class GameEngine(
                         interactionQueue = interactionQueue,
                         cursorPowerManager = cursorPowerManager,
                         equippedRelicIds = equippedRelicIds,
-                        rushiaStacks = rushiaStacks
+                        rushiaStacks = rushiaStacks,
+                        allowCombatActions = false
                     )
                     if (remaining == 0) {
+                        projectiles.clear()
+                        battlefield.cleanseBetweenWaves(simRandom)
+                        for (i in units.indices) {
+                            val u = units[i]
+                            val heal = (u.maxHp * 0.15f).toInt().coerceAtLeast(12)
+                            units[i] = u.copy(
+                                hp = (u.hp + heal).coerceAtMost(u.maxHp),
+                                pacifiedForWave = false,
+                                debuffTicks = 0,
+                                currentTargetX = null,
+                                currentTargetY = null
+                            )
+                        }
                         val draftOptions = upgradeManager.generateBetweenWaveRewards(
                             waveCleared = current.waveInfo.waveNumber,
                             battlefield = battlefield,
@@ -782,17 +832,24 @@ class GameEngine(
                         _state.value = current.copy(
                             tick = nextTick,
                             phase = GamePhase.REWARD_DRAFT,
+                            cells = battlefield.snapshotCells(),
+                            units = units.toList(),
+                            activeTargetLinks = emptyList(),
+                            activeWaveModifier = ActiveWaveModifier(),
+                            boardClearSweepProgress = 0f,
                             pendingRewards = draftOptions,
-                            projectiles = projectiles.toList(),
+                            projectiles = emptyList(),
                             slashEffects = slashEffects.toList(),
                             damageNumbers = damageNumbers.toList(),
                             activeSynergies = combatStep.activeSynergies,
-                            lastEventBanner = "Choose 1 of 3 Encore Upgrades!"
+                            lastEventBanner = "Stage cleansed! Choose 1 of 3 Encore Upgrades!"
                         )
                     } else {
                         _state.value = current.copy(
                             tick = nextTick,
                             waveInfo = current.waveInfo.copy(waveClearCountdownTicks = remaining),
+                            boardClearSweepProgress = sweepProgress,
+                            activeTargetLinks = emptyList(),
                             projectiles = projectiles.toList(),
                             slashEffects = slashEffects.toList(),
                             damageNumbers = damageNumbers.toList(),
@@ -804,5 +861,82 @@ class GameEngine(
                 GamePhase.PAUSED, GamePhase.VICTORY, GamePhase.DEFEAT, GamePhase.REWARD_DRAFT -> Unit
             }
         }
+    }
+
+    private fun enterCombatPhase(tick: Long) {
+        val current = _state.value
+        val waveNum = current.waveInfo.waveNumber
+        val modType = waveManager.modifierForWave(waveNum)
+
+        // Reset wave-scoped statuses on all active units
+        for (i in units.indices) {
+            if (units[i].pacifiedForWave) {
+                units[i] = units[i].copy(pacifiedForWave = false)
+            }
+        }
+
+        var modifier = ActiveWaveModifier(type = modType)
+        var extraSouls = 0
+        var modBanner: String? = null
+
+        when (modType) {
+            WaveModifierType.THE_PACIFIST -> {
+                val eligibleIndices = units.indices.filter { !units[it].isToken }
+                    .ifEmpty { units.indices.toList() }
+                if (eligibleIndices.isNotEmpty()) {
+                    val chosenIdx = eligibleIndices[simRandom.nextInt(eligibleIndices.size)]
+                    val chosen = units[chosenIdx].copy(pacifiedForWave = true)
+                    units[chosenIdx] = chosen
+                    modifier = ActiveWaveModifier(
+                        type = WaveModifierType.THE_PACIFIST,
+                        affectedUnitId = chosen.instanceId
+                    )
+                    modBanner = "The Pacifist! ${chosen.name} is forced to heal enemies this wave!"
+                }
+            }
+
+            WaveModifierType.THE_DESTROYER -> {
+                val (destroyedCoords, refund) = battlefield.destroyRandomTiles(2, simRandom, units)
+                extraSouls = refund
+                for (coord in destroyedCoords) {
+                    slashEffects.add(
+                        SlashEffect(
+                            id = "destroy_${coord.col}_${coord.row}_$tick",
+                            x = coord.col + 0.5f,
+                            y = coord.row + 0.5f,
+                            radius = 0.9f,
+                            colorHex = 0xFFF43F5E,
+                            maxAgeTicks = 14
+                        )
+                    )
+                }
+                modifier = ActiveWaveModifier(
+                    type = WaveModifierType.THE_DESTROYER,
+                    destroyedCoords = destroyedCoords
+                )
+                modBanner = "The Destroyer shattered ${destroyedCoords.size} tiles!"
+            }
+
+            WaveModifierType.NONE -> Unit
+        }
+
+        val defaultBanner = if (current.waveInfo.isBossWave) {
+            "BOSS WAVE $waveNum ENGAGED!"
+        } else {
+            "Wave $waveNum Engaged!"
+        }
+
+        _state.value = current.copy(
+            tick = tick,
+            phase = GamePhase.COMBAT,
+            cells = battlefield.snapshotCells(),
+            units = units.toList(),
+            slashEffects = slashEffects.toList(),
+            souls = current.souls + extraSouls,
+            waveInfo = current.waveInfo.copy(deployCountdownTicks = 0),
+            activeWaveModifier = modifier,
+            boardClearSweepProgress = 0f,
+            lastEventBanner = modBanner ?: defaultBanner
+        )
     }
 }

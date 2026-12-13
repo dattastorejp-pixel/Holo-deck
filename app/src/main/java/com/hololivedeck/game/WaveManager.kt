@@ -1,5 +1,8 @@
 package com.hololivedeck.game
 
+import com.hololivedeck.data.models.TileType
+import kotlin.random.Random
+
 class WaveManager(
     val maxWaves: Int = 8
 ) {
@@ -7,12 +10,19 @@ class WaveManager(
         val waveNumber: Int,
         val spawnQueue: List<String>,
         val spawnIntervalTicks: Int,
-        val isBossWave: Boolean
+        val isBossWave: Boolean,
+        val modifierType: WaveModifierType
     )
 
     private var activeBlueprint: WaveBlueprint? = null
     private var nextSpawnIndex = 0
     private var spawnTimerTicks = 0
+
+    fun modifierForWave(waveNumber: Int): WaveModifierType = when (waveNumber) {
+        3, 4 -> WaveModifierType.THE_PACIFIST
+        7, 8 -> WaveModifierType.THE_DESTROYER
+        else -> WaveModifierType.NONE
+    }
 
     fun prepareWave(waveNumber: Int): WaveInfo {
         val isBossWave = waveNumber == 4 || waveNumber == 8
@@ -66,7 +76,8 @@ class WaveManager(
             waveNumber = waveNumber,
             spawnQueue = queue,
             spawnIntervalTicks = interval,
-            isBossWave = isBossWave
+            isBossWave = isBossWave,
+            modifierType = modifierForWave(waveNumber)
         )
         nextSpawnIndex = 0
         spawnTimerTicks = 10
@@ -86,7 +97,8 @@ class WaveManager(
     fun stepSpawning(
         waveInfo: WaveInfo,
         enemyManager: EnemyManager,
-        battlefieldCols: Int,
+        battlefield: Battlefield,
+        random: Random,
         enemies: MutableList<EnemyInstance>
     ): WaveInfo {
         val blueprint = activeBlueprint ?: return waveInfo
@@ -95,12 +107,44 @@ class WaveManager(
         spawnTimerTicks--
         return if (spawnTimerTicks <= 0) {
             val defId = blueprint.spawnQueue[nextSpawnIndex]
-            val lane = enemyManager.pickRandomLane()
+            var lane = enemyManager.pickRandomLane()
+            var nativeCol: Int? = null
+
+            // Allow Shadow Avatars, Digital Phantoms, or every 3rd wave invader to materialize directly on grid cells
+            val eligibleNative = defId == "shadow_avatar" ||
+                defId == "digital_phantom" ||
+                (blueprint.waveNumber >= 2 && defId != "null_idol_chimera" && defId != "void_conductor_omega" && nextSpawnIndex % 3 == 2)
+
+            if (eligibleNative && random.nextFloat() < 0.65f) {
+                val minNativeCol = (battlefield.cols - 2).coerceAtLeast(1)
+                val openCells = buildList {
+                    for (c in minNativeCol until battlefield.cols) {
+                        for (r in 0 until battlefield.rows) {
+                            val cell = battlefield.getCell(c, r)
+                            if (cell != null &&
+                                cell.occupantId == null &&
+                                cell.tileType != TileType.DESTROYED &&
+                                cell.tileType != TileType.LOCKED &&
+                                enemies.none { it.gridCol == c && it.laneRow == r }
+                            ) {
+                                add(cell)
+                            }
+                        }
+                    }
+                }
+                val chosen = openCells.randomOrNull(random)
+                if (chosen != null) {
+                    nativeCol = chosen.col
+                    lane = chosen.row
+                }
+            }
+
             val spawned = enemyManager.spawnEnemy(
                 defId = defId,
                 waveNumber = blueprint.waveNumber,
                 laneRow = lane,
-                battlefieldCols = battlefieldCols
+                battlefieldCols = battlefield.cols,
+                gridNativeCol = nativeCol
             )
             if (spawned != null) {
                 enemies.add(spawned)

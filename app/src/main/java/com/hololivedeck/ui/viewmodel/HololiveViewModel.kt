@@ -87,6 +87,8 @@ class HololiveViewModel(application: Application) : AndroidViewModel(application
     private var prevBossPresent: Boolean = false
     private var prevBossPhase: Int = 1
     private var prevProjectileCount: Int = 0
+    private var prevDestroyedCount: Int = 0
+    private var prevModifierActive: Boolean = false
 
     init {
         viewModelScope.launch {
@@ -108,8 +110,20 @@ class HololiveViewModel(application: Application) : AndroidViewModel(application
         val hasBoss = state.enemies.any { it.isBoss }
         val maxBossPhase = state.enemies.filter { it.isBoss }.maxOfOrNull { it.bossPhase } ?: 1
 
-        if ((hasBoss && !prevBossPresent) || (hasBoss && maxBossPhase > prevBossPhase)) {
+        val destroyedCount = state.activeWaveModifier.destroyedCoords.size
+        val modifierActive = state.activeWaveModifier.type != com.hololivedeck.game.WaveModifierType.NONE &&
+            state.phase == GamePhase.COMBAT
+
+        if ((hasBoss && !prevBossPresent) ||
+            (hasBoss && maxBossPhase > prevBossPhase) ||
+            (destroyedCount > prevDestroyedCount) ||
+            (modifierActive && !prevModifierActive)
+        ) {
             soundAndHaptic.playBossAlert()
+        }
+
+        if (prevDestroyedCount > 0 && destroyedCount == 0 && state.phase == GamePhase.COMBAT) {
+            soundAndHaptic.playWaveClear()
         }
 
         if (state.interactionEventsProcessed > prevInteractionCount && state.tick > 0L) {
@@ -155,6 +169,8 @@ class HololiveViewModel(application: Application) : AndroidViewModel(application
         prevBossPresent = hasBoss
         prevBossPhase = maxBossPhase
         prevProjectileCount = state.projectiles.size
+        prevDestroyedCount = destroyedCount
+        prevModifierActive = modifierActive
     }
 
     fun playUiTap() {
@@ -173,6 +189,8 @@ class HololiveViewModel(application: Application) : AndroidViewModel(application
         prevBossPhase = 1
         prevInteractionCount = 0
         prevProjectileCount = 0
+        prevDestroyedCount = 0
+        prevModifierActive = false
         prevPhase = GamePhase.DEPLOYING
 
         soundAndHaptic.playDeploy()

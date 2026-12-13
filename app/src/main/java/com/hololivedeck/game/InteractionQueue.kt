@@ -5,6 +5,7 @@ import com.hololivedeck.data.models.PortraitStyle
 import com.hololivedeck.data.models.Rarity
 import com.hololivedeck.data.models.SummonRule
 import com.hololivedeck.data.models.TargetingRule
+import com.hololivedeck.data.models.TileType
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -19,6 +20,27 @@ sealed interface InteractionEvent {
         override val depth: Int = 0
     ) : InteractionEvent {
         override val dedupKey: String = "DEVOUR:$predatorId:$victimId"
+    }
+
+    data class ConsumeFlesh(
+        val predatorId: String,
+        val col: Int,
+        val row: Int,
+        override val depth: Int = 0
+    ) : InteractionEvent {
+        override val dedupKey: String = "FLESH:$predatorId:$col:$row"
+    }
+
+    data class AbsorbStat(
+        val predatorId: String,
+        val atkGain: Int,
+        val hpGain: Int,
+        val sourceKey: String,
+        val fxX: Float,
+        val fxY: Float,
+        override val depth: Int = 0
+    ) : InteractionEvent {
+        override val dedupKey: String = "ABSORB:$predatorId:$sourceKey"
     }
 
     data class Sacrifice(
@@ -138,6 +160,14 @@ class InteractionQueue {
                     val outcome = handleDevour(event, battlefield, units, slashEffects, damageNumbers)
                     if (outcome != null) latestBanner = outcome
                 }
+                is InteractionEvent.ConsumeFlesh -> {
+                    val outcome = handleConsumeFlesh(event, battlefield, units, slashEffects, damageNumbers)
+                    if (outcome != null) latestBanner = outcome
+                }
+                is InteractionEvent.AbsorbStat -> {
+                    val outcome = handleAbsorbStat(event, units, slashEffects, damageNumbers)
+                    if (outcome != null) latestBanner = outcome
+                }
                 is InteractionEvent.Sacrifice -> {
                     val (souls, banner) = handleSacrifice(
                         event,
@@ -170,7 +200,6 @@ class InteractionQueue {
             }
         }
 
-        // Discard any remaining overflow beyond per-tick limit to prevent runaway spikes
         if (queue.size > MAX_EVENTS_PER_TICK) {
             queue.clear()
         }
@@ -217,7 +246,8 @@ class InteractionQueue {
             baseAtk = predator.baseAtk + gainedAtk,
             effectiveAtk = predator.effectiveAtk + gainedAtk,
             inheritedHpBonus = predator.inheritedHpBonus + gainedHp,
-            inheritedAtkBonus = predator.inheritedAtkBonus + gainedAtk
+            inheritedAtkBonus = predator.inheritedAtkBonus + gainedAtk,
+            gluttonyStacks = predator.gluttonyStacks + 1
         )
 
         slashEffects.add(
@@ -225,17 +255,19 @@ class InteractionQueue {
                 id = "devour_${fxCounter++}",
                 x = victim.col + 0.5f,
                 y = victim.row + 0.5f,
-                radius = 0.65f,
-                colorHex = predator.portraitStyle.accentHex
+                radius = 0.72f,
+                colorHex = 0xFFFF4D8D,
+                maxAgeTicks = 12
             )
         )
         damageNumbers.add(
             DamageNumber(
-                id = "devour_hp_${fxCounter++}",
+                id = "devour_atk_${fxCounter++}",
                 x = predator.col + 0.5f,
-                y = predator.row + 0.25f,
+                y = predator.row + 0.22f,
                 amount = gainedAtk,
-                isHeal = true
+                isStatGain = true,
+                labelOverride = "+$gainedAtk ATK"
             )
         )
 
@@ -250,6 +282,143 @@ class InteractionQueue {
         }
 
         return "${predator.name} devoured ${victim.name} (+$gainedAtk ATK, +$gainedHp HP)!"
+    }
+
+    private fun handleConsumeFlesh(
+        event: InteractionEvent.ConsumeFlesh,
+        battlefield: Battlefield,
+        units: MutableList<UnitInstance>,
+        slashEffects: MutableList<SlashEffect>,
+        damageNumbers: MutableList<DamageNumber>
+    ): String? {
+        val predIdx = units.indexOfFirst { it.instanceId == event.predatorId }
+        if (predIdx < 0) return null
+
+        val fleshAtk = battlefield.consumeFlesh(event.col, event.row)
+        if (fleshAtk <= 0) return null
+
+        val predator = units[predIdx]
+        val gainedHp = fleshAtk * 2
+        val nextMaxHp = predator.maxHp + gainedHp
+        val nextStacks = predator.gluttonyStacks + 1
+
+        units[predIdx] = predator.copy(
+            maxHp = nextMaxHp,
+            hp = (predator.hp + gainedHp).coerceAtMost(nextMaxHp),
+            baseAtk = predator.baseAtk + fleshAtk,
+            effectiveAtk = predator.effectiveAtk + fleshAtk,
+            inheritedAtkBonus = predator.inheritedAtkBonus + fleshAtk,
+            inheritedHpBonus = predator.inheritedHpBonus + gainedHp,
+            gluttonyStacks = nextStacks
+        )
+
+        // Red consumption pulse on both the Flesh tile and the predator tile
+        slashEffects.add(
+            SlashEffect(
+                id = "flesh_eat_${fxCounter++}",
+                x = event.col + 0.5f,
+                y = event.row + 0.5f,
+                radius = 0.75f,
+                colorHex = 0xFFF43F5E,
+                maxAgeTicks = 12
+            )
+        )
+        if (event.col != predator.col || event.row != predator.row) {
+            slashEffects.add(
+                SlashEffect(
+                    id = "flesh_pred_${fxCounter++}",
+                    x = predator.col + 0.5f,
+                    y = predator.row + 0.5f,
+                    radius = 0.62f,
+                    colorHex = 0xFFFFD166,
+                    maxAgeTicks = 10
+                )
+            )
+        }
+        damageNumbers.add(
+            DamageNumber(
+                id = "flesh_popup_${fxCounter++}",
+                x = predator.col + 0.5f,
+                y = predator.row + 0.22f,
+                amount = fleshAtk,
+                isStatGain = true,
+                labelOverride = "+$fleshAtk ATK"
+            )
+        )
+
+        // Follow-up FIFO chain: every 3rd Gluttony feast shares +3 ATK / heal pulse with adjacent allies
+        if (nextStacks % 3 == 0) {
+            val adjIds = battlefield.getAdjacentCells(predator.col, predator.row)
+                .mapNotNull { it.occupantId }
+                .toSet()
+            for (i in units.indices) {
+                if (units[i].instanceId in adjIds) {
+                    val ally = units[i]
+                    units[i] = ally.copy(
+                        hp = (ally.hp + 20).coerceAtMost(ally.maxHp),
+                        baseAtk = ally.baseAtk + 3,
+                        effectiveAtk = ally.effectiveAtk + 3,
+                        inheritedAtkBonus = ally.inheritedAtkBonus + 3
+                    )
+                    damageNumbers.add(
+                        DamageNumber(
+                            id = "feast_share_${fxCounter++}",
+                            x = ally.col + 0.5f,
+                            y = ally.row + 0.25f,
+                            amount = 3,
+                            isStatGain = true,
+                            labelOverride = "+3 ATK"
+                        )
+                    )
+                }
+            }
+        }
+
+        return "${predator.name} consumed Flesh (+$fleshAtk ATK, +$gainedHp HP)!"
+    }
+
+    private fun handleAbsorbStat(
+        event: InteractionEvent.AbsorbStat,
+        units: MutableList<UnitInstance>,
+        slashEffects: MutableList<SlashEffect>,
+        damageNumbers: MutableList<DamageNumber>
+    ): String? {
+        val predIdx = units.indexOfFirst { it.instanceId == event.predatorId }
+        if (predIdx < 0 || (event.atkGain <= 0 && event.hpGain <= 0)) return null
+
+        val predator = units[predIdx]
+        val nextMaxHp = predator.maxHp + event.hpGain
+        units[predIdx] = predator.copy(
+            maxHp = nextMaxHp,
+            hp = (predator.hp + event.hpGain).coerceAtMost(nextMaxHp),
+            baseAtk = predator.baseAtk + event.atkGain,
+            effectiveAtk = predator.effectiveAtk + event.atkGain,
+            inheritedAtkBonus = predator.inheritedAtkBonus + event.atkGain,
+            inheritedHpBonus = predator.inheritedHpBonus + event.hpGain,
+            gluttonyStacks = predator.gluttonyStacks + 1
+        )
+
+        slashEffects.add(
+            SlashEffect(
+                id = "abs_${fxCounter++}",
+                x = event.fxX,
+                y = event.fxY,
+                radius = 0.55f,
+                colorHex = 0xFFFFD166,
+                maxAgeTicks = 10
+            )
+        )
+        damageNumbers.add(
+            DamageNumber(
+                id = "abs_num_${fxCounter++}",
+                x = predator.col + 0.5f,
+                y = predator.row + 0.22f,
+                amount = event.atkGain,
+                isStatGain = true,
+                labelOverride = "+${event.atkGain} ATK"
+            )
+        )
+        return "${predator.name} [Gluttony] absorbed +${event.atkGain} ATK!"
     }
 
     private fun handleSacrifice(
@@ -314,7 +483,6 @@ class InteractionQueue {
             }
         }
 
-        // Source gains +15% of sacrificed ATK
         val srcIdx = units.indexOfFirst { it.instanceId == event.sourceId }
         if (srcIdx >= 0) {
             val src = units[srcIdx]
@@ -322,9 +490,13 @@ class InteractionQueue {
             units[srcIdx] = src.copy(
                 baseAtk = src.baseAtk + atkGain,
                 effectiveAtk = src.effectiveAtk + atkGain,
+                inheritedAtkBonus = src.inheritedAtkBonus + atkGain,
                 kills = src.kills + killsFromBurst
             )
         }
+
+        // Leave a small Flesh remnant on the sacrificed tile for follow-up Gluttony consumption
+        battlefield.placeFlesh(sacrificed.col, sacrificed.row, 6)
 
         if (sacrificed.isAlumna) {
             enqueue(
@@ -346,13 +518,15 @@ class InteractionQueue {
     ): String? {
         val rule = event.summonRule
         if (!rule.enabled || rule.tokenName.isBlank()) return null
-
-        // Limit simultaneous tokens on board to keep grid playable
         if (units.count { it.isToken } >= 5) return null
 
         val targetCell = if (event.preferredCoord != null) {
             val adj = battlefield.getAdjacentCells(event.preferredCoord.col, event.preferredCoord.row)
-                .firstOrNull { it.occupantId == null && it.tileType != com.hololivedeck.data.models.TileType.LOCKED }
+                .firstOrNull {
+                    it.occupantId == null &&
+                        it.tileType != TileType.LOCKED &&
+                        it.tileType != TileType.DESTROYED
+                }
             adj ?: battlefield.getEligibleEmptyCells().firstOrNull()
         } else {
             battlefield.getEligibleEmptyCells().firstOrNull()
@@ -411,7 +585,11 @@ class InteractionQueue {
         if (units.any { it.instanceId == snap.instanceId }) return null
 
         val preferred = battlefield.getCell(snap.col, snap.row)
-        val spawnCell = if (preferred != null && preferred.occupantId == null) {
+        val spawnCell = if (preferred != null &&
+            preferred.occupantId == null &&
+            preferred.tileType != TileType.DESTROYED &&
+            preferred.tileType != TileType.LOCKED
+        ) {
             preferred
         } else {
             battlefield.getEligibleEmptyCells().firstOrNull()
@@ -474,7 +652,8 @@ class InteractionQueue {
                         x = ally.col + 0.5f,
                         y = ally.row + 0.25f,
                         amount = atkTransfer,
-                        isHeal = true
+                        isStatGain = true,
+                        labelOverride = "+$atkTransfer ATK"
                     )
                 )
             }

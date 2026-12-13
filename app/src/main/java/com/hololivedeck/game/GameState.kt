@@ -18,15 +18,39 @@ enum class GamePhase {
     DEFEAT
 }
 
+enum class WaveModifierType(val title: String, val description: String) {
+    NONE("Standard Stage", "No corruption modifier active."),
+    THE_PACIFIST(
+        "The Pacifist",
+        "Every wave, forces a unit on a tile to heal enemies for the duration of one wave."
+    ),
+    THE_DESTROYER(
+        "The Destroyer",
+        "Destroys 2 random tiles. The tiles are restored again upon death."
+    )
+}
+
+data class ActiveWaveModifier(
+    val type: WaveModifierType = WaveModifierType.NONE,
+    val affectedUnitId: String? = null,
+    val destroyedCoords: List<GridCoord> = emptyList(),
+    val sourceBossId: String? = null
+)
+
 data class GridCoord(val col: Int, val row: Int)
 
 data class GridCell(
     val col: Int,
     val row: Int,
     val tileType: TileType = TileType.STANDARD,
+    val previousTileType: TileType = TileType.STANDARD,
     val occupantId: String? = null,
-    val isPositionLocked: Boolean = false
-)
+    val isPositionLocked: Boolean = false,
+    val fleshAtkValue: Int = 0
+) {
+    val isDestroyed: Boolean get() = tileType == TileType.DESTROYED
+    val hasFlesh: Boolean get() = fleshAtkValue > 0 && tileType != TileType.DESTROYED
+}
 
 data class ActiveSynergy(
     val tag: String,
@@ -147,7 +171,12 @@ data class UnitInstance(
     val isEvolved: Boolean = false,
     val inheritedAtkBonus: Int = 0,
     val inheritedHpBonus: Int = 0,
-    val debuffTicks: Int = 0
+    val debuffTicks: Int = 0,
+    val pacifiedForWave: Boolean = false,
+    val eatCooldownTicks: Int = 0,
+    val gluttonyStacks: Int = 0,
+    val currentTargetX: Float? = null,
+    val currentTargetY: Float? = null
 )
 
 data class EnemyInstance(
@@ -157,6 +186,8 @@ data class EnemyInstance(
     val archetype: EnemyArchetype,
     val laneRow: Int,
     val xPosition: Float,
+    val gridCol: Int? = null,
+    val isGridNative: Boolean = false,
     val hp: Int,
     val maxHp: Int,
     val shield: Int = 0,
@@ -176,6 +207,15 @@ data class EnemyInstance(
     val phaseShimmerTicks: Int = 0,
     val isBoss: Boolean = false,
     val bossPhase: Int = 1
+)
+
+data class TargetLink(
+    val fromX: Float,
+    val fromY: Float,
+    val toX: Float,
+    val toY: Float,
+    val colorHex: Long,
+    val isPacifyHeal: Boolean = false
 )
 
 data class ProjectileInstance(
@@ -207,6 +247,8 @@ data class DamageNumber(
     val amount: Int,
     val isCrit: Boolean = false,
     val isHeal: Boolean = false,
+    val isStatGain: Boolean = false,
+    val labelOverride: String? = null,
     val ageTicks: Int = 0
 )
 
@@ -231,6 +273,7 @@ data class GameState(
     val cells: List<GridCell> = emptyList(),
     val units: List<UnitInstance> = emptyList(),
     val enemies: List<EnemyInstance> = emptyList(),
+    val activeTargetLinks: List<TargetLink> = emptyList(),
     val projectiles: List<ProjectileInstance> = emptyList(),
     val slashEffects: List<SlashEffect> = emptyList(),
     val damageNumbers: List<DamageNumber> = emptyList(),
@@ -238,6 +281,8 @@ data class GameState(
     val discardPileIds: List<String> = emptyList(),
     val nextDrawCardId: String? = null,
     val waveInfo: WaveInfo = WaveInfo(),
+    val activeWaveModifier: ActiveWaveModifier = ActiveWaveModifier(),
+    val boardClearSweepProgress: Float = 0f,
     val stageHp: Int = 100,
     val maxStageHp: Int = 100,
     val souls: Int = 10,

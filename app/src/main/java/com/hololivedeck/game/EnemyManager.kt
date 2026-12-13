@@ -18,7 +18,8 @@ class EnemyManager(
         waveNumber: Int,
         laneRow: Int,
         battlefieldCols: Int,
-        customX: Float? = null
+        customX: Float? = null,
+        gridNativeCol: Int? = null
     ): EnemyInstance? {
         val def = TalentCatalog.getEnemy(defId) ?: return null
         val waveScale = 1f + (waveNumber - 1) * 0.16f
@@ -27,13 +28,19 @@ class EnemyManager(
         val scaledShield = (def.baseShield * (1f + (waveNumber - 1) * 0.12f)).roundToInt()
         val isBoss = def.archetype == EnemyArchetype.CORRUPTED_BOSS
 
+        val clampedNativeCol = gridNativeCol?.coerceIn(0, (battlefieldCols - 1).coerceAtLeast(0))
+        val initialX = clampedNativeCol?.let { it + 0.5f } ?: customX ?: (battlefieldCols + 0.95f)
+        val initialCol = clampedNativeCol ?: initialX.toInt().takeIf { it in 0 until battlefieldCols }
+
         return EnemyInstance(
             instanceId = "enemy_${nextEnemyCounter++}",
             defId = def.id,
             name = def.name,
             archetype = def.archetype,
             laneRow = laneRow.coerceIn(0, 3),
-            xPosition = customX ?: (battlefieldCols + 1.75f),
+            xPosition = initialX,
+            gridCol = initialCol,
+            isGridNative = clampedNativeCol != null,
             hp = scaledHp,
             maxHp = scaledHp,
             shield = scaledShield,
@@ -44,7 +51,7 @@ class EnemyManager(
             attackRange = def.attackRange,
             armor = def.armor + (waveNumber - 1) / 3,
             rewardSouls = def.rewardSouls,
-            attackCooldownTicks = 0,
+            attackCooldownTicks = if (clampedNativeCol != null) 8 else 0,
             primaryHex = def.primaryHex,
             accentHex = def.accentHex,
             emblem = def.emblem,
@@ -93,10 +100,16 @@ class EnemyManager(
                 battlefield.spawnHazardTile(random)
                 val addLane1 = (enemy.laneRow + 1) % 4
                 val addLane2 = (enemy.laneRow + 3) % 4
+                val nativeCol = (battlefield.cols - 1).coerceAtLeast(1)
                 spawnEnemy("glitchling", waveNumber, addLane1, battlefield.cols, enemy.xPosition + 0.35f)
                     ?.let { newlySpawnedAdds.add(it) }
-                spawnEnemy("shadow_avatar", waveNumber, addLane2, battlefield.cols, enemy.xPosition + 0.45f)
-                    ?.let { newlySpawnedAdds.add(it) }
+                spawnEnemy(
+                    defId = "shadow_avatar",
+                    waveNumber = waveNumber,
+                    laneRow = addLane2,
+                    battlefieldCols = battlefield.cols,
+                    gridNativeCol = if (battlefield.getCell(nativeCol, addLane2)?.occupantId == null) nativeCol else null
+                )?.let { newlySpawnedAdds.add(it) }
                 bannerMessage = "${enemy.name} entered PHASE 2! Hazard tile & adds spawned!"
             }
 
@@ -106,8 +119,11 @@ class EnemyManager(
                 val nextShimmer = (enemy.phaseShimmerTicks - 1).coerceAtLeast(0)
                 if (nextPhaseCd == 0 && enemy.xPosition > 0.7f) {
                     val blinkDist = if (isTimeSlowed) 0.25f else 0.50f
+                    val nextBlinkX = (enemy.xPosition - blinkDist).coerceAtLeast(0.2f)
+                    val blinkCol = nextBlinkX.toInt().takeIf { it in 0 until battlefield.cols }
                     enemy = enemy.copy(
-                        xPosition = (enemy.xPosition - blinkDist).coerceAtLeast(0.2f),
+                        xPosition = nextBlinkX,
+                        gridCol = blinkCol,
                         phaseCooldownTicks = 65,
                         phaseShimmerTicks = 10
                     )
@@ -125,10 +141,14 @@ class EnemyManager(
                 }
             }
 
-            // Hazard tile burn if enemy walks over a HAZARD cell inside the grid
+            // Hazard / Destroyed tile effect if enemy walks inside the grid
             val colUnder = enemy.xPosition.toInt()
+            var tileSpeedMult = 1.0f
             if (colUnder in 0 until battlefield.cols) {
                 val cell = battlefield.getCell(colUnder, enemy.laneRow)
+                if (cell?.tileType == TileType.DESTROYED) {
+                    tileSpeedMult = 0.78f
+                }
                 if (cell?.tileType == TileType.HAZARD && tick % 20L == 0L) {
                     val hazardDmg = 8
                     val remHp = (enemy.hp - hazardDmg).coerceAtLeast(0)
@@ -142,6 +162,7 @@ class EnemyManager(
                         )
                     )
                     if (enemy.hp <= 0) {
+                        battlefield.placeFleshNear(colUnder, enemy.laneRow, 6, random)
                         enemyIterator.remove()
                         continue
                     }
@@ -153,7 +174,7 @@ class EnemyManager(
                 .filter { idx ->
                     val u = units[idx]
                     u.row == enemy.laneRow &&
-                        enemy.xPosition >= u.col + 0.1f &&
+                        enemy.xPosition >= u.col + 0.05f &&
                         abs(enemy.xPosition - (u.col + 0.5f)) <= enemy.attackRange
                 }
                 .maxByOrNull { units[it].col }
@@ -216,10 +237,10 @@ class EnemyManager(
                 } else {
                     enemy = enemy.copy(attackCooldownTicks = nextCooldown)
                 }
-                enemyIterator.set(enemy)
+                enemyIterator.set(enemy.copy(gridCol = colUnder.takeIf { it in 0 until battlefield.cols }))
             } else {
                 // Advance leftward
-                val nextX = enemy.xPosition - enemy.moveSpeed * dt
+                val nextX = enemy.xPosition - enemy.moveSpeed * tileSpeedMult * dt
                 if (nextX <= 0.08f) {
                     val breach = when (enemy.archetype) {
                         EnemyArchetype.CORRUPTED_MASCOT -> 18
@@ -241,9 +262,11 @@ class EnemyManager(
                     bannerMessage = "${enemy.name} breached Lane ${enemy.laneRow + 1} (-$breach Stage HP)!"
                     enemyIterator.remove()
                 } else {
+                    val nextCol = nextX.toInt().takeIf { it in 0 until battlefield.cols }
                     enemyIterator.set(
                         enemy.copy(
                             xPosition = nextX,
+                            gridCol = nextCol,
                             attackCooldownTicks = (enemy.attackCooldownTicks - 1).coerceAtLeast(0)
                         )
                     )

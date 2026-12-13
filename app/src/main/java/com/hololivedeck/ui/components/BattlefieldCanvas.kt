@@ -17,6 +17,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
@@ -203,13 +204,16 @@ fun BattlefieldCanvas(
                 TileType.BUFF_ASPD -> Color(0xFF132A38)
                 TileType.HAZARD -> Color(0xFF331526)
                 TileType.LOCKED -> Color(0xFF0E1320)
+                TileType.DESTROYED -> Color(0xFF090810)
                 TileType.STANDARD -> StageSurface
             }
 
             val borderColor = when {
+                cell.tileType == TileType.DESTROYED -> CrimsonBreach.copy(alpha = 0.72f)
                 state.armedCursorPower == CursorPowerType.IDOLS_INSPIRATION -> StarlightGold.copy(alpha = 0.7f * pulse)
                 isSelected -> HoloCyan
                 isInspired -> StarlightGold
+                cell.hasFlesh -> Color(0xFFF43F5E).copy(alpha = 0.9f)
                 cell.tileType == TileType.BUFF_ATK -> StarlightGold.copy(alpha = 0.75f)
                 cell.tileType == TileType.BUFF_ASPD -> HoloCyan.copy(alpha = 0.75f)
                 cell.tileType == TileType.HAZARD -> CrimsonBreach.copy(alpha = 0.8f)
@@ -230,18 +234,34 @@ fun BattlefieldCanvas(
                     cornerRadius = CornerRadius(10f, 10f)
                 )
             }
+            if (cell.tileType == TileType.DESTROYED) {
+                // Cracked void tile X-fracture lines
+                drawLine(
+                    color = CrimsonBreach.copy(alpha = 0.55f),
+                    start = Offset(left + 8f, top + 8f),
+                    end = Offset(left + boxSize - 8f, top + boxSize - 8f),
+                    strokeWidth = 2.5f
+                )
+                drawLine(
+                    color = CrimsonBreach.copy(alpha = 0.55f),
+                    start = Offset(left + boxSize - 8f, top + 8f),
+                    end = Offset(left + 8f, top + boxSize - 8f),
+                    strokeWidth = 2.5f
+                )
+            }
             drawRoundRect(
                 color = borderColor,
                 topLeft = Offset(left, top),
                 size = Size(boxSize, boxSize),
                 cornerRadius = CornerRadius(10f, 10f),
-                style = Stroke(width = if (isSelected || isInspired) 3.2f else 1.5f)
+                style = Stroke(width = if (isSelected || isInspired || cell.hasFlesh) 3.0f else 1.5f)
             )
 
             val tileTag = when (cell.tileType) {
                 TileType.BUFF_ATK -> "ATK+"
                 TileType.BUFF_ASPD -> "SPD+"
                 TileType.HAZARD -> "HAZ"
+                TileType.DESTROYED -> "VOID"
                 else -> null
             }
             if (tileTag != null) {
@@ -273,6 +293,51 @@ fun BattlefieldCanvas(
                     topLeft = Offset(left + boxSize - lockLayout.size.width - 5f, top + 3f)
                 )
             }
+
+            // Render grid-native Flesh / Meat pickup directly on cell
+            if (cell.hasFlesh) {
+                val fcx = left + boxSize / 2f
+                val fcy = top + boxSize / 2f - 4f
+                val fRadius = boxSize * 0.24f
+                drawCircle(
+                    color = Color(0xFFF43F5E).copy(alpha = 0.24f * pulse),
+                    radius = fRadius * 1.45f,
+                    center = Offset(fcx, fcy)
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0xFFFF758F), Color(0xFFB91C1C)),
+                        center = Offset(fcx - fRadius * 0.2f, fcy - fRadius * 0.2f),
+                        radius = fRadius
+                    ),
+                    radius = fRadius,
+                    center = Offset(fcx, fcy)
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.85f),
+                    radius = fRadius * 0.42f,
+                    center = Offset(fcx + fRadius * 0.25f, fcy + fRadius * 0.15f),
+                    style = Stroke(width = 2.2f)
+                )
+                val fleshLabel = textMeasurer.measure(
+                    text = "+${cell.fleshAtkValue}",
+                    style = TextStyle(
+                        color = Color(0xFFFFE4E6),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                )
+                drawRoundRect(
+                    color = Color(0xFF7F1D1D).copy(alpha = 0.92f),
+                    topLeft = Offset(fcx - fleshLabel.size.width / 2f - 5f, top + boxSize - fleshLabel.size.height - 5f),
+                    size = Size(fleshLabel.size.width + 10f, fleshLabel.size.height + 2f),
+                    cornerRadius = CornerRadius(6f, 6f)
+                )
+                drawText(
+                    textLayoutResult = fleshLabel,
+                    topLeft = Offset(fcx - fleshLabel.size.width / 2f, top + boxSize - fleshLabel.size.height - 4f)
+                )
+            }
         }
 
         // 3. Left Breach Line
@@ -293,11 +358,41 @@ fun BattlefieldCanvas(
                 originX + (selectedUnit.col + 0.5f) * cellSize,
                 originY + (selectedUnit.row + 0.5f) * cellSize
             )
+            val ringColor = when {
+                selectedUnit.pacifiedForWave -> EmeraldHeal
+                selectedUnit.gluttonyStacks > 0 -> Color(0xFFF43F5E)
+                else -> HoloCyan
+            }
             drawCircle(
-                color = HoloCyan.copy(alpha = 0.24f),
+                color = ringColor.copy(alpha = 0.08f),
+                radius = selectedUnit.range * cellSize,
+                center = center
+            )
+            drawCircle(
+                color = ringColor.copy(alpha = 0.65f),
                 radius = selectedUnit.range * cellSize,
                 center = center,
-                style = Stroke(width = 2.5f)
+                style = Stroke(width = 3.0f)
+            )
+        }
+
+        // 4b. Active Target Links & Target Reticules
+        state.activeTargetLinks.forEach { link ->
+            val fromPt = Offset(originX + link.fromX * cellSize, originY + link.fromY * cellSize)
+            val toPt = Offset(originX + link.toX * cellSize, originY + link.toY * cellSize)
+            val linkColor = if (link.isPacifyHeal) EmeraldHeal else Color(link.colorHex)
+            drawLine(
+                color = linkColor.copy(alpha = 0.45f),
+                start = fromPt,
+                end = toPt,
+                strokeWidth = if (link.isPacifyHeal) 2.5f else 1.8f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+            )
+            drawCircle(
+                color = linkColor.copy(alpha = 0.7f),
+                radius = cellSize * 0.25f,
+                center = toPt,
+                style = Stroke(width = 2.0f)
             )
         }
 
@@ -341,6 +436,7 @@ fun BattlefieldCanvas(
 
             drawCircle(
                 color = when {
+                    unit.pacifiedForWave -> EmeraldHeal
                     unit.debuffTicks > 0 -> VioletSkill
                     unit.isEvolved -> IdolMagenta
                     unit.isAlumna -> StarlightGold
@@ -348,7 +444,7 @@ fun BattlefieldCanvas(
                 },
                 radius = tokenRadius,
                 center = tokenCenter,
-                style = Stroke(width = if (unit.isAlumna || unit.isEvolved) 3f else 2f)
+                style = Stroke(width = if (unit.isAlumna || unit.isEvolved || unit.pacifiedForWave) 3.2f else 2f)
             )
 
             val emblemLayout = textMeasurer.measure(
@@ -367,7 +463,20 @@ fun BattlefieldCanvas(
                 )
             )
 
-            if (unit.level > 1 || unit.isEvolved) {
+            if (unit.pacifiedForWave) {
+                val pacifyLayout = textMeasurer.measure(
+                    text = "PACIFY",
+                    style = TextStyle(
+                        color = EmeraldHeal,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                )
+                drawText(
+                    textLayoutResult = pacifyLayout,
+                    topLeft = Offset(cx - pacifyLayout.size.width / 2f, tokenCenter.y - tokenRadius - 12f)
+                )
+            } else if (unit.level > 1 || unit.isEvolved) {
                 val badgeText = buildString {
                     if (unit.isEvolved) append("EVO ")
                     if (unit.level > 1) append("Lv${unit.level}")
@@ -385,6 +494,30 @@ fun BattlefieldCanvas(
                     topLeft = Offset(cx - lvLayout.size.width / 2f, tokenCenter.y - tokenRadius - 12f)
                 )
             }
+
+            // Crisp numeric ATK badge on unit cell
+            val atkLayout = textMeasurer.measure(
+                text = "${unit.effectiveAtk}",
+                style = TextStyle(
+                    color = if (unit.gluttonyStacks > 0) StarlightGold else TextPrimary,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            )
+            val atkChipW = atkLayout.size.width + 8f
+            val atkChipH = atkLayout.size.height + 2f
+            val atkChipX = originX + (unit.col + 1) * cellSize - atkChipW - 5f
+            val atkChipY = originY + (unit.row + 1) * cellSize - atkChipH - 12f
+            drawRoundRect(
+                color = Color(0xFF0A0E18).copy(alpha = 0.88f),
+                topLeft = Offset(atkChipX, atkChipY),
+                size = Size(atkChipW, atkChipH),
+                cornerRadius = CornerRadius(5f, 5f)
+            )
+            drawText(
+                textLayoutResult = atkLayout,
+                topLeft = Offset(atkChipX + 4f, atkChipY + 1f)
+            )
 
             val barW = cellSize * 0.66f
             val barH = 5f
@@ -477,6 +610,26 @@ fun BattlefieldCanvas(
                     size = Size(eBarW * shieldFrac, 3f)
                 )
             }
+
+            // Grid-native / enemy numeric stat badge
+            val enemyStatLayout = textMeasurer.measure(
+                text = "${enemy.hp}",
+                style = TextStyle(
+                    color = TextPrimary,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            )
+            drawRoundRect(
+                color = Color(0xFF090D1A).copy(alpha = 0.85f),
+                topLeft = Offset(ex - enemyStatLayout.size.width / 2f - 4f, ey + radius + 2f),
+                size = Size(enemyStatLayout.size.width + 8f, enemyStatLayout.size.height + 2f),
+                cornerRadius = CornerRadius(4f, 4f)
+            )
+            drawText(
+                textLayoutResult = enemyStatLayout,
+                topLeft = Offset(ex - enemyStatLayout.size.width / 2f, ey + radius + 3f)
+            )
         }
 
         // 7. Projectiles
@@ -513,24 +666,54 @@ fun BattlefieldCanvas(
             )
         }
 
-        // 9. Floating Damage / Heal Numbers (High quality or Crits/Heals on Medium)
+        // 8b. Between-Wave Cleanse / Barrier Sweep (video_3 reference)
+        if (state.boardClearSweepProgress > 0f) {
+            val sweepX = originX + (gridWidth + laneZoneWidth * 0.4f) * state.boardClearSweepProgress
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        StarlightGold.copy(alpha = 0.28f),
+                        HoloCyan.copy(alpha = 0.45f)
+                    ),
+                    startX = (sweepX - cellSize * 0.9f).coerceAtLeast(originX),
+                    endX = sweepX
+                ),
+                topLeft = Offset((sweepX - cellSize * 0.9f).coerceAtLeast(originX), originY),
+                size = Size(
+                    (sweepX - (sweepX - cellSize * 0.9f).coerceAtLeast(originX)).coerceAtLeast(1f),
+                    gridHeight
+                )
+            )
+            drawLine(
+                color = StarlightGold.copy(alpha = 0.95f),
+                start = Offset(sweepX, originY),
+                end = Offset(sweepX, originY + gridHeight),
+                strokeWidth = 5f
+            )
+        }
+
+        // 9. Floating Damage / Heal / Stat Gain Numbers
         if (graphicsQuality != GraphicsQuality.LOW) {
             state.damageNumbers.forEach { dmg ->
-                if (graphicsQuality == GraphicsQuality.MEDIUM && !dmg.isCrit && !dmg.isHeal) return@forEach
+                if (graphicsQuality == GraphicsQuality.MEDIUM &&
+                    !dmg.isCrit && !dmg.isHeal && !dmg.isStatGain
+                ) return@forEach
                 val dx = originX + dmg.x * cellSize
                 val dy = originY + dmg.y * cellSize
                 val alpha = (1f - dmg.ageTicks / 14f).coerceIn(0f, 1f)
                 val textColor = when {
+                    dmg.isStatGain -> StarlightGold.copy(alpha = alpha)
                     dmg.isHeal -> EmeraldHeal.copy(alpha = alpha)
                     dmg.isCrit -> StarlightGold.copy(alpha = alpha)
                     else -> TextPrimary.copy(alpha = alpha)
                 }
-                val label = if (dmg.isHeal) "+${dmg.amount}" else "${dmg.amount}"
+                val label = dmg.labelOverride ?: if (dmg.isHeal) "+${dmg.amount}" else "${dmg.amount}"
                 val layout = textMeasurer.measure(
                     text = label,
                     style = TextStyle(
                         color = textColor,
-                        fontSize = if (dmg.isCrit) 13.sp else 11.sp,
+                        fontSize = if (dmg.isCrit || dmg.isStatGain) 13.sp else 11.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
                 )

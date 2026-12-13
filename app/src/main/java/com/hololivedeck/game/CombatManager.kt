@@ -18,7 +18,9 @@ class CombatManager(
         val killsThisTick: Int,
         val soulsGained: Int,
         val rushiaBonusStacksGained: Int,
-        val activeSynergies: List<ActiveSynergy>
+        val activeSynergies: List<ActiveSynergy>,
+        val activeTargetLinks: List<TargetLink> = emptyList(),
+        val defeatedBossIds: List<String> = emptyList()
     )
 
     fun updateCombat(
@@ -32,7 +34,8 @@ class CombatManager(
         interactionQueue: InteractionQueue,
         cursorPowerManager: CursorPowerManager,
         equippedRelicIds: List<String>,
-        rushiaStacks: Int
+        rushiaStacks: Int,
+        allowCombatActions: Boolean = true
     ): CombatStepResult {
         updateEffects(projectiles, slashEffects, damageNumbers)
 
@@ -147,6 +150,59 @@ class CombatManager(
                 )
             }
 
+            // Periodic Grid Eating / Flesh Consumption
+            var nextEatCd = (u.eatCooldownTicks - 1).coerceAtLeast(0)
+            if (allowCombatActions && !u.pacifiedForWave) {
+                if (cell != null && cell.hasFlesh) {
+                    interactionQueue.enqueue(
+                        InteractionEvent.ConsumeFlesh(
+                            predatorId = u.instanceId,
+                            col = cell.col,
+                            row = cell.row,
+                            depth = 0
+                        )
+                    )
+                } else if (def != null && def.devourRule.enabled && nextEatCd == 0) {
+                    val nearbyFlesh = battlefield.getSelfAndAdjacentCells(u.col, u.row)
+                        .firstOrNull { it.hasFlesh }
+                    if (nearbyFlesh != null) {
+                        interactionQueue.enqueue(
+                            InteractionEvent.ConsumeFlesh(
+                                predatorId = u.instanceId,
+                                col = nearbyFlesh.col,
+                                row = nearbyFlesh.row,
+                                depth = 0
+                            )
+                        )
+                        nextEatCd = 16
+                    } else {
+                        val adjIds = battlefield.getAdjacentCells(u.col, u.row)
+                            .mapNotNull { it.occupantId }
+                            .toSet()
+                        val victim = units.firstOrNull { cand ->
+                            cand.instanceId in adjIds &&
+                                cand.instanceId != u.instanceId &&
+                                battlefield.getCell(cand.col, cand.row)?.isPositionLocked != true &&
+                                (cand.isToken ||
+                                    (def.devourRule.targetTag != null && def.devourRule.targetTag in cand.synergyTags))
+                        }
+                        if (victim != null) {
+                            interactionQueue.enqueue(
+                                InteractionEvent.Devour(
+                                    predatorId = u.instanceId,
+                                    victimId = victim.instanceId,
+                                    inheritRatio = def.devourRule.statInheritRatio,
+                                    depth = 0
+                                )
+                            )
+                            nextEatCd = 40
+                        } else {
+                            nextEatCd = 12
+                        }
+                    }
+                }
+            }
+
             val baseRange = (def?.range ?: u.range) + (if (u.isEvolved) (def?.evolutionRule?.rangeBonus ?: 0.4f) else 0f)
             val effectiveRange = if (hasInaTome && u.col <= 1) baseRange + 0.8f else baseRange
 
@@ -154,22 +210,69 @@ class CombatManager(
                 hp = updatedHp,
                 range = effectiveRange,
                 debuffTicks = nextDebuff,
+                eatCooldownTicks = nextEatCd,
                 effectiveAtk = (u.baseAtk * atkMult).roundToInt(),
-                effectiveAttackSpeed = u.baseAttackSpeed * aspdMult
+                effectiveAttackSpeed = u.baseAttackSpeed * aspdMult,
+                currentTargetX = if (!allowCombatActions || enemies.isEmpty()) null else u.currentTargetX,
+                currentTargetY = if (!allowCombatActions || enemies.isEmpty()) null else u.currentTargetY
             )
         }
 
-        if (enemies.isEmpty()) {
+        if (!allowCombatActions || enemies.isEmpty()) {
             return CombatStepResult(
                 killsThisTick = 0,
                 soulsGained = 0,
                 rushiaBonusStacksGained = 0,
-                activeSynergies = synergyBonuses.activeSynergies
+                activeSynergies = synergyBonuses.activeSynergies,
+                activeTargetLinks = emptyList(),
+                defeatedBossIds = emptyList()
             )
         }
 
         var kills = 0
         var soulsGained = 0
+        val targetLinks = mutableListOf<TargetLink>()
+        val defeatedBossIds = mutableListOf<String>()
+
+        fun handleEnemyDefeat(
+            killedEnemy: EnemyInstance,
+            killerUnit: UnitInstance,
+            killerDef: com.hololivedeck.data.models.CharacterDef?
+        ) {
+            if (killedEnemy.isBoss) {
+                defeatedBossIds.add(killedEnemy.instanceId)
+            }
+            val dropCol = killedEnemy.xPosition.toInt().coerceIn(0, battlefield.cols - 1)
+            val isGlutton = killerDef?.devourRule?.enabled == true
+            if (isGlutton) {
+                val absorbedAtk = (killedEnemy.atk * 0.25f).roundToInt().coerceAtLeast(2)
+                interactionQueue.enqueue(
+                    InteractionEvent.AbsorbStat(
+                        predatorId = killerUnit.instanceId,
+                        atkGain = absorbedAtk,
+                        hpGain = 8,
+                        sourceKey = killedEnemy.instanceId,
+                        fxX = killedEnemy.xPosition,
+                        fxY = killedEnemy.laneRow + 0.5f,
+                        depth = 0
+                    )
+                )
+            }
+            val dropChance = when {
+                killedEnemy.isBoss -> 1.0f
+                killedEnemy.rewardSouls >= 4 -> 0.85f
+                isGlutton -> 0.55f
+                else -> 0.35f
+            }
+            if (random.nextFloat() < dropChance) {
+                val fleshVal = when {
+                    killedEnemy.isBoss -> 16
+                    killedEnemy.rewardSouls >= 4 -> 10
+                    else -> 6
+                }
+                battlefield.placeFleshNear(dropCol, killedEnemy.laneRow, fleshVal, random)
+            }
+        }
 
         for (i in units.indices) {
             var unit = units[i]
@@ -196,7 +299,7 @@ class CombatManager(
             }
 
             if (enemies.isEmpty()) {
-                units[i] = unit
+                units[i] = unit.copy(currentTargetX = null, currentTargetY = null)
                 continue
             }
 
@@ -210,16 +313,81 @@ class CombatManager(
             }
 
             if (inRangeEnemies.isEmpty()) {
-                units[i] = unit
+                units[i] = unit.copy(currentTargetX = null, currentTargetY = null)
                 continue
             }
 
-            val target = selectTarget(unit, inRangeEnemies, battlefield) ?: continue
+            val target = selectTarget(unit, inRangeEnemies, battlefield)
+            if (target == null) {
+                units[i] = unit.copy(currentTargetX = null, currentTargetY = null)
+                continue
+            }
+
+            val startX = unit.col + 0.5f
+            val startY = unit.row + 0.5f
+            val targetX = target.xPosition
+            val targetY = target.laneRow + 0.5f
+
+            targetLinks.add(
+                TargetLink(
+                    fromX = startX,
+                    fromY = startY,
+                    toX = targetX,
+                    toY = targetY,
+                    colorHex = if (unit.pacifiedForWave) 0xFF34D399 else unit.portraitStyle.accentHex,
+                    isPacifyHeal = unit.pacifiedForWave
+                )
+            )
+
             val isActiveTrigger = unit.activeCooldownTicks == 0
             val shouldAttack = unit.attackCooldownTicks == 0 || isActiveTrigger
 
             if (!shouldAttack) {
-                units[i] = unit
+                units[i] = unit.copy(currentTargetX = targetX, currentTargetY = targetY)
+                continue
+            }
+
+            val resetBasic = (20f / unit.effectiveAttackSpeed).roundToInt().coerceAtLeast(4)
+
+            // THE PACIFIST wave modifier: unit is forced to heal enemies instead of harming them
+            if (unit.pacifiedForWave) {
+                val enemyIdx = enemies.indexOfFirst { it.instanceId == target.instanceId }
+                if (enemyIdx >= 0) {
+                    val healedEnemy = enemies[enemyIdx]
+                    val healAmount = (unit.effectiveAtk * 0.35f).roundToInt().coerceAtLeast(10)
+                    enemies[enemyIdx] = healedEnemy.copy(
+                        hp = (healedEnemy.hp + healAmount).coerceAtMost(healedEnemy.maxHp)
+                    )
+                    projectiles.add(
+                        ProjectileInstance(
+                            id = "pacify_${nextFxCounter++}",
+                            startX = startX,
+                            startY = startY,
+                            targetX = targetX,
+                            targetY = targetY,
+                            progress = 0.28f,
+                            colorHex = 0xFF34D399,
+                            isCrit = false,
+                            isEnemy = false
+                        )
+                    )
+                    damageNumbers.add(
+                        DamageNumber(
+                            id = "pacify_heal_${nextFxCounter++}",
+                            x = targetX,
+                            y = targetY - 0.15f,
+                            amount = healAmount,
+                            isHeal = true
+                        )
+                    )
+                }
+                units[i] = unit.copy(
+                    attackCooldownTicks = if (!isActiveTrigger) resetBasic else unit.attackCooldownTicks,
+                    activeCooldownTicks = if (isActiveTrigger) unit.activeMaxCooldownTicks else unit.activeCooldownTicks,
+                    lastAttackTick = tick,
+                    currentTargetX = targetX,
+                    currentTargetY = targetY
+                )
                 continue
             }
 
@@ -241,11 +409,6 @@ class CombatManager(
                 multiplier *= 1.60f
                 isCrit = true
             }
-
-            val startX = unit.col + 0.5f
-            val startY = unit.row + 0.5f
-            val targetX = target.xPosition
-            val targetY = target.laneRow + 0.5f
 
             if (unit.range <= 2.4f) {
                 slashEffects.add(
@@ -289,6 +452,7 @@ class CombatManager(
             if (hitResult.killed > 0 && unit.defId == "houshou_marine") {
                 soulsGained += hitResult.killed
             }
+            hitResult.defeatedEnemy?.let { handleEnemyDefeat(it, unit, def) }
 
             val isSplashUnit = unit.defId in setOf(
                 "mori_calliope", "usada_pekora", "shirogane_noel", "houshou_marine",
@@ -316,6 +480,7 @@ class CombatManager(
                     )
                     kills += splashRes.killed
                     soulsGained += splashRes.souls
+                    splashRes.defeatedEnemy?.let { handleEnemyDefeat(it, unit, def) }
                 }
             }
 
@@ -354,13 +519,14 @@ class CombatManager(
                 }
             }
 
-            val resetBasic = (20f / unit.effectiveAttackSpeed).roundToInt().coerceAtLeast(4)
             units[i] = unit.copy(
                 attackCooldownTicks = if (!isActiveTrigger) resetBasic else unit.attackCooldownTicks,
                 activeCooldownTicks = if (isActiveTrigger) unit.activeMaxCooldownTicks else unit.activeCooldownTicks,
                 attackCount = nextAttackCount,
                 kills = unit.kills + hitResult.killed,
-                lastAttackTick = tick
+                lastAttackTick = tick,
+                currentTargetX = targetX,
+                currentTargetY = targetY
             )
         }
 
@@ -368,11 +534,17 @@ class CombatManager(
             killsThisTick = kills,
             soulsGained = soulsGained,
             rushiaBonusStacksGained = kills,
-            activeSynergies = synergyBonuses.activeSynergies
+            activeSynergies = synergyBonuses.activeSynergies,
+            activeTargetLinks = targetLinks,
+            defeatedBossIds = defeatedBossIds
         )
     }
 
-    private data class HitOutcome(val killed: Int, val souls: Int)
+    private data class HitOutcome(
+        val killed: Int,
+        val souls: Int,
+        val defeatedEnemy: EnemyInstance? = null
+    )
 
     private fun applyDamageToEnemy(
         tick: Long,
@@ -415,7 +587,7 @@ class CombatManager(
         return if (remainingHp <= 0) {
             enemies.removeAt(idx)
             val soulDrop = enemy.rewardSouls + if (hasMarineCompass) 2 else 0
-            HitOutcome(killed = 1, souls = soulDrop)
+            HitOutcome(killed = 1, souls = soulDrop, defeatedEnemy = enemy)
         } else {
             enemies[idx] = enemy.copy(
                 shield = newShield,

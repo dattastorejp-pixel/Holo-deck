@@ -61,6 +61,7 @@ import com.hololivedeck.game.CursorPowerStatus
 import com.hololivedeck.game.EnemyInstance
 import com.hololivedeck.game.GamePhase
 import com.hololivedeck.game.GameState
+import com.hololivedeck.game.WaveModifierType
 import com.hololivedeck.ui.components.BattlefieldCanvas
 import com.hololivedeck.ui.components.RewardDraftOverlay
 import com.hololivedeck.ui.components.TalentPortraitCanvas
@@ -130,6 +131,11 @@ fun BattleScreen(
                 onToggleSpeed = onToggleSpeed,
                 onRequestExit = { showRetreatConfirm = true }
             )
+
+            if (state.activeWaveModifier.type != WaveModifierType.NONE) {
+                Spacer(modifier = Modifier.height(4.dp))
+                WaveModifierBanner(state = state)
+            }
 
             if (activeBoss != null) {
                 Spacer(modifier = Modifier.height(4.dp))
@@ -361,6 +367,22 @@ fun BattleScreen(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = TextSecondary
                                 )
+                                if (selectedUnit.gluttonyStacks > 0) {
+                                    Text(
+                                        text = "[Gluttony] Stacks: ${selectedUnit.gluttonyStacks} (+${selectedUnit.inheritedAtkBonus} ATK absorbed)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = StarlightGold,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                if (selectedUnit.pacifiedForWave) {
+                                    Text(
+                                        text = "CURSED [The Pacifist]: Forced to heal enemies this wave",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = EmeraldHeal,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                                 Text(
                                     text = "Passive: ${selectedUnit.passiveName}",
                                     style = MaterialTheme.typography.labelMedium,
@@ -392,15 +414,32 @@ fun BattleScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TextPrimary
                                 )
-                                OutlinedButton(
-                                    onClick = onToggleLockSelectedCell,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    border = BorderStroke(1.dp, StarlightGold.copy(alpha = 0.6f))
-                                ) {
+                                if (selectedCellData.hasFlesh) {
                                     Text(
-                                        text = if (selectedCellData.isPositionLocked) "Unlock Cell" else "Lock Cell",
-                                        color = StarlightGold
+                                        text = "Flesh Item: +${selectedCellData.fleshAtkValue} ATK / +${selectedCellData.fleshAtkValue * 2} HP on consume",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color(0xFFF43F5E),
+                                        fontWeight = FontWeight.Bold
                                     )
+                                }
+                                if (selectedCellData.isDestroyed) {
+                                    Text(
+                                        text = "VOID: Tile destroyed by The Destroyer until defeated.",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = CrimsonBreach,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                } else {
+                                    OutlinedButton(
+                                        onClick = onToggleLockSelectedCell,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        border = BorderStroke(1.dp, StarlightGold.copy(alpha = 0.6f))
+                                    ) {
+                                        Text(
+                                            text = if (selectedCellData.isPositionLocked) "Unlock Cell" else "Lock Cell",
+                                            color = StarlightGold
+                                        )
+                                    }
                                 }
                             } else {
                                 Text(
@@ -485,6 +524,54 @@ fun BattleScreen(
                         Text("Stay", color = HoloCyan)
                     }
                 }
+            )
+        }
+    }
+}
+
+@Composable
+private fun WaveModifierBanner(state: GameState) {
+    val modifier = state.activeWaveModifier
+    val affectedName = modifier.affectedUnitId?.let { id ->
+        state.units.firstOrNull { it.instanceId == id }?.name
+    }
+    val statusSuffix = when (modifier.type) {
+        WaveModifierType.THE_PACIFIST -> if (affectedName != null) " • Target: $affectedName" else ""
+        WaveModifierType.THE_DESTROYER -> if (modifier.destroyedCoords.isNotEmpty()) {
+            " • ${modifier.destroyedCoords.size} Tiles Shattered"
+        } else {
+            " • Tiles Restored"
+        }
+        WaveModifierType.NONE -> ""
+    }
+    val accent = if (modifier.type == WaveModifierType.THE_PACIFIST) EmeraldHeal else CrimsonBreach
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1D1120)),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.8f)),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = modifier.type.title.uppercase(),
+                style = MaterialTheme.typography.labelMedium,
+                color = accent,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = modifier.type.description + statusSuffix,
+                style = MaterialTheme.typography.labelMedium,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
         }
     }

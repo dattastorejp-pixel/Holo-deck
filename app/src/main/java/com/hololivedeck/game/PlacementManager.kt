@@ -125,7 +125,12 @@ class PlacementManager(
                 TileType.BUFF_ATK -> 14f
                 TileType.BUFF_ASPD -> 14f
                 TileType.HAZARD -> -12f
+                TileType.DESTROYED -> -999f
                 else -> 0f
+            }
+
+            if (cell.hasFlesh) {
+                score += if (def.devourRule.enabled) 34f else 18f
             }
 
             score += random.nextFloat() * 4f
@@ -217,11 +222,41 @@ class PlacementManager(
             )
         }
 
-        // Enqueue Devour if an eligible adjacent target exists
+        // Always consume Flesh item if deployed directly onto a cell holding Flesh
+        val selfCell = battlefield.getCell(placedUnit.col, placedUnit.row)
+        if (selfCell != null && selfCell.hasFlesh && interactionQueue != null) {
+            interactionQueue.enqueue(
+                InteractionEvent.ConsumeFlesh(
+                    predatorId = placedUnit.instanceId,
+                    col = selfCell.col,
+                    row = selfCell.row,
+                    depth = 0
+                )
+            )
+        }
+
+        // Devour/Gluttony predators also immediately consume any adjacent Flesh items
+        if (def.devourRule.enabled && interactionQueue != null) {
+            for (adjCell in adjacentCells) {
+                if (adjCell.hasFlesh) {
+                    interactionQueue.enqueue(
+                        InteractionEvent.ConsumeFlesh(
+                            predatorId = placedUnit.instanceId,
+                            col = adjCell.col,
+                            row = adjCell.row,
+                            depth = 0
+                        )
+                    )
+                }
+            }
+        }
+
+        // Enqueue Devour if an eligible unlocked adjacent target exists
         if (def.devourRule.enabled && interactionQueue != null && adjacentUnitIds.isNotEmpty()) {
             val victim = units.firstOrNull { candidate ->
                 candidate.instanceId in adjacentUnitIds &&
                     candidate.instanceId != placedUnit.instanceId &&
+                    battlefield.getCell(candidate.col, candidate.row)?.isPositionLocked != true &&
                     (def.devourRule.targetTag == null ||
                         def.devourRule.targetTag in candidate.synergyTags ||
                         candidate.isToken)
